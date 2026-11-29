@@ -34,7 +34,7 @@ class UploadTests(unittest.TestCase):
     def setUp(self):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.root = Path(self.directory.name) / 'recordings'
+        self.root = Path(self.directory.name).resolve() / 'recordings'
         self.root.mkdir()
 
     def finalized(self, name='test-1'):
@@ -190,7 +190,8 @@ class UploadRuntimeTests(unittest.TestCase):
                                                   'state_at_recording_start': 'ready'})
         self.assertEqual(set(metadata['paths']['experiment_csvs']), {'main_sequence.csv', 'fail_safe.csv'})
         for name in ('main_sequence.csv', 'fail_safe.csv'):
-            self.assertEqual(resolve_artifact(Path(self.directory.name), first.run_id, name), first.directory / name)
+            self.assertEqual(resolve_artifact(Path(self.directory.name), first.run_id, name),
+                             (first.directory / name).resolve())
         runtime.set_recording(True)
         second = runtime.recorder.paths
         runtime.set_recording(False)
@@ -232,7 +233,7 @@ class UploadRuntimeTests(unittest.TestCase):
         self.assertTrue((recorder.directory / 'stepper_raw.csv').exists())
 
     def test_ed593_raw_and_historical_esp32_files_remain_downloadable(self):
-        root = Path(self.directory.name)
+        root = Path(self.directory.name).resolve()
         run = root / 'saved-run'
         run.mkdir()
         for name in ('ed593_raw.csv', 'esp32_raw.csv'):

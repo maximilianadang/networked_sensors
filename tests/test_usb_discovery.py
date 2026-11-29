@@ -12,7 +12,7 @@ class UsbDiscoveryTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.discovery = core.discover_controllino_usb
         self.sys = self.root / 'sys/class/tty'
         self.dev = self.root / 'dev'
@@ -98,8 +98,9 @@ class UsbDiscoveryTests(unittest.TestCase):
 
     def test_stale_numbered_path_recovers_but_explicit_identity_stays_selected(self):
         alias = self.device()
+        exists = core.os.path.exists
         with patch.object(core, 'discover_controllino_usb', self.discover), \
-             patch.object(core.os.path, 'exists', side_effect=lambda p: False if p == '/dev/ttyACM0' else Path(p).exists()):
+             patch.object(core.os.path, 'exists', side_effect=lambda p: False if p == '/dev/ttyACM0' else exists(p)):
             self.assertEqual(self.source('/dev/ttyACM0')._usb_port_to_open(), str(alias))
             selected = '/dev/serial/by-id/missing-controller'
             self.assertEqual(self.source(selected)._usb_port_to_open(), selected)
