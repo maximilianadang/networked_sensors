@@ -322,6 +322,27 @@ class FailSafeRuntimeTests(unittest.TestCase):
                                      'fail_safe_csv': sequence_csv([command(duration_s=1)])})
         self.assertEqual(runtime.experiment_state(), state)
 
+    def test_default_pressure_guard_enters_fail_safe_before_motor_or_valve_start(self):
+        config = json.loads(self.config_path.read_text())
+        config['pressure_inputs']['1']['calibration']['pressure_max'] = 25
+        self.config_path.write_text(json.dumps(config))
+        self.stepper.payload['adc'][0] = 900  # Valid acquisition at 22.5 mbar.
+        self.stepper.refresh()
+        runtime = self.runtime()  # Uses the actual repository default CSV pair.
+        runtime.start_experiment({})
+        for index in range(1, 30):
+            self.poll(runtime, index / 10)
+            if runtime.experiment.state != 'running':
+                break
+        state = runtime.experiment_state()
+        self.assertEqual(state['state'], 'failed')
+        self.assertEqual(state['sequence'], 'fail_safe')
+        self.assertEqual(state['failure']['checks']['pressure']['observed'], 22.5)
+        self.assertEqual(state['failure']['checks']['pressure']['maximum'], 20)
+        self.assertEqual(self.stepper.commands, [b'V1 L5,0\n', b'V1 L6,0\n', b'V1 L4,0\n', b'V1 X\n', b'V1 C0\n'])
+        self.assertTrue(all(row['status'] == 'passed' for row in state['results'] if row['sequence'] == 'fail_safe'))
+        self.assertFalse(runtime.recording)
+
     def test_pressure_trip_closes_then_halts_then_ramps_and_records_valve_failure(self):
         runtime = self.setup_experiment()
         for index in range(1, 20):

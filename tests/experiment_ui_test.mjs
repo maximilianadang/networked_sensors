@@ -9,8 +9,10 @@ class Element {
     this.children = [];
     this.listeners = {};
     this.textContent = "";
+    this.classList = {add() {}, remove() {}};
   }
   addEventListener(name, handler) { this.listeners[name] = handler; }
+  setAttribute(name, value) { this[name] = value; }
   appendChild(child) { this.children.push(child); }
   replaceChildren(...children) { this.children = children; }
   querySelector(name) { return this.sections[name]; }
@@ -24,7 +26,7 @@ globalThis.document = {
   getElementById: id => elements[id], createElement: () => new Element(),
   querySelector: () => null, // Prevent dashboard startup and device I/O.
 };
-const {createExperimentComponent, stepperLimitBlocks, stepperInterlockPresentation, API} =
+const {createExperimentComponent, createToolbarComponent, renderSources, stepperLimitBlocks, stepperInterlockPresentation, API} =
   await import("../dashboard_app/static/app-lean.js");
 for (const [side, blocked, retreat] of [["negative", "reverse", "forward"], ["positive", "forward", "reverse"]]) {
   const latest = {stepper_mode: "controllino", [`stepper_${side}_limit_active`]: true};
@@ -225,4 +227,34 @@ check(elements.experimentFailSafeCsv.value === preservedFailSafe && elements.exp
   "An incompatible load response must never overwrite the drafted fail safe");
 check(elements.experimentStart.disabled && elements.experimentFeedback.textContent.includes("Restart dashboard.py"),
   "An incompatible response must require restart and leave Start blocked");
+
+for (const id of ["runDot", "runStatus", "clockText", "startRun", "stopRun", "exportRun", "recordingUploadStatus"]) {
+  elements[id] = new Element();
+}
+const toolbar = createToolbarComponent({getState: () => ({latest: {}, run: {}}), solenoids: [],
+  applySample() {}, setRunState() {}, setEspTransportMessage() {}});
+toolbar.renderRun({recording: true, recording_upload: {enabled: true, state: "uploading"}});
+check(elements.runStatus.textContent === "Recording" && elements.recordingUploadStatus.textContent === "Uploading recording",
+  "A previous upload must have its own status while a new test records");
+toolbar.renderRun({recording: false, recording_upload: {enabled: true, state: "retry", error: "offline"}});
+check(elements.recordingUploadStatus.textContent === "Upload pending retry" && elements.recordingUploadStatus.title === "offline",
+  "Upload errors must remain visible without claiming the recording failed");
+check(!elements.startRun.disabled, "A failed upload must not prevent recording the next test");
+toolbar.renderRun({recording: false, recording_upload: {enabled: true, state: "uploaded"}});
+check(elements.recordingUploadStatus.textContent === "Recording uploaded", "Successful upload must be reported");
+toolbar.renderRun({recording: false, recording_upload: {enabled: false, state: "disabled"}});
+check(elements.recordingUploadStatus.hidden, "Upload status must stay hidden when uploads are disabled");
+
+// Source diagnostics must follow the configured communicator, not legacy markup.
+document.getElementById = id => (elements[id] ??= new Element());
+Element.prototype.closest = function(selector) {
+  this.ancestors ??= {};
+  return this.ancestors[selector] ??= new Element();
+};
+renderSources({esp32_mode: "off", stepper_mode: "controllino"}, 0);
+check(elements.espStatus.closest(".pill").hidden && elements.espMode.closest(".source-row").hidden,
+  "Disabled ESP32 must be absent from both the status strip and source details");
+renderSources({esp32_mode: "real", esp32_connected: true, stepper_mode: "off"}, 1);
+check(!elements.espStatus.closest(".pill").hidden && !elements.espMode.closest(".source-row").hidden,
+  "Source visibility must remain correct when a communicator is explicitly enabled");
 print("PASS: motor confirmation, wait progress, completion, and explicit restart UI checks");

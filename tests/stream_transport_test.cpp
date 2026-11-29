@@ -2,6 +2,7 @@
 #include <string>
 #include "stream_io.h"
 #include "ethernet_stream.h"
+#include "motion_fence.h"
 FakeSPI SPI;
 FakeW5100 W5100;
 ClientState clients[2];
@@ -16,6 +17,22 @@ static std::string drain(StreamIO::Output &out, unsigned chunk = 7) {
   return result;
 }
 int main() {
+  MotionFence fence;
+  for (const std::string start : {"V1 R1", "V1 R-1", "V1 H295", "V1 G100,295,7"}) {
+    assert(MotionFence::starts(start.c_str()));
+    char old[64]; strcpy(old, (start + "|" + std::to_string(fence.epoch())).c_str());
+    char fresh[64]; strcpy(fresh, old);
+    assert(fence.permits(fresh) && std::string(fresh) == start);
+    fence.advance(); // Stop, limit, completion, accepted start or reconnect.
+    assert(!fence.permits(old));
+    strcpy(fresh, (start + "|" + std::to_string(fence.epoch())).c_str());
+    assert(fence.permits(fresh));
+  }
+  for (const char *stop : {"V1 R0", "V1 X", "V1 E1"}) assert(!MotionFence::starts(stop));
+  for (const char *suffix : {"", "|", "|-1", "|0", "|4294967296", "|1x", "|1|2"}) {
+    char invalid[64]; strcpy(invalid, (std::string("V1 R1") + suffix).c_str());
+    assert(!fence.permits(invalid));
+  }
   StreamIO::Line line;
   // Fragmentation and CRLF keep exactly one V1 command.
   for (char c : std::string("@17 V1 M")) assert(line.push(c) == StreamIO::Line::MORE);

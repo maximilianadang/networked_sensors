@@ -110,13 +110,13 @@ class ControllinoLimitTests(unittest.TestCase):
         controls = core.DeviceControls([controller])
         self.assertTrue(controller.status()['stepper_home_capable'])
         controls.home(dict(controller.status()), {'speed_mm_s': 2})
-        self.assertEqual(controller.commands[-1], b'V1 H394\n')
+        self.assertEqual(controller.commands[-1], b'V1 H394|1\n')
         with self.assertRaisesRegex(RuntimeError, "busy"):
             controls.home(dict(controller.status()), {"speed_mm_s": 1})
         controller.payload.update(lx=1 << 16, mv=0, st=5, sps=0)
         controller.refresh()
         controls.home(dict(controller.status()), {'speed_mm_s': 1})
-        self.assertEqual(controller.commands[-1], b'V1 H197\n')
+        self.assertEqual(controller.commands[-1], b'V1 H197|2\n')
         for speed in (None, True, 0, 11, float('nan')):
             with self.subTest(speed=speed), self.assertRaises((ValueError, TypeError)):
                 controls.home(dict(controller.status()), {'speed_mm_s': speed})
@@ -175,7 +175,7 @@ class ControllinoLimitTests(unittest.TestCase):
                 controls.local_run(dict(controller.status()), {'direction': 0})
                 self.assertEqual(controller.commands[-1], b'V1 R0\n')
                 controls.local_run(dict(controller.status()), {'direction': retreat})
-                self.assertEqual(controller.commands[-1], f'V1 R{retreat}\n'.encode())
+                self.assertEqual(controller.commands[-1], f'V1 R{retreat}|2\n'.encode())
 
     def test_rejects_incomplete_or_conflicting_input_metadata(self):
         controller = self.controller()

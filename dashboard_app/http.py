@@ -7,6 +7,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from motion_order import motion_origin
 
 from .runtime import DashboardRuntime, DEFAULT_EXPERIMENT_PATH, DEFAULT_FAIL_SAFE_PATH
 
@@ -56,6 +57,14 @@ def parse_body(handler: BaseHTTPRequestHandler) -> dict[str, object]:
         return payload
     decoded = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
     return {key: values[-1] if values else "" for key, values in decoded.items()}
+
+
+def parse_motion_body(handler: BaseHTTPRequestHandler, *, allow_stop: bool = False) -> dict[str, object]:
+    values = parse_body(handler)
+    stop = allow_stop and values.get("direction") == 0 and not isinstance(values.get("direction"), bool)
+    if not stop and (not isinstance(values.get("motion_token"), str) or "motion_epoch" not in values):
+        raise ValueError("Motion requires the current stepper_motion_token and motion_epoch; refresh the dashboard")
+    return values
 
 
 def build_handler(runtime: DashboardRuntime, quiet: bool = True) -> type[BaseHTTPRequestHandler]:
@@ -116,6 +125,10 @@ def build_handler(runtime: DashboardRuntime, quiet: bool = True) -> type[BaseHTT
                 )
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib hook
+            with motion_origin(f"http:{self.client_address[0]}"):
+                self._post()
+
+        def _post(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
@@ -137,7 +150,7 @@ def build_handler(runtime: DashboardRuntime, quiet: bool = True) -> type[BaseHTT
                     index = int(query.get("n", [""])[0])
                     self._send_json(runtime.toggle_solenoid(index))
                 elif path == "/api/stepper/move":
-                    self._send_json(runtime.move_stepper(parse_body(self)))
+                    self._send_json(runtime.move_stepper(parse_motion_body(self)))
                 elif path == "/api/stepper/stop":
                     self._send_json(runtime.stop_stepper())
                 elif path == "/api/stepper/estop":
@@ -155,13 +168,13 @@ def build_handler(runtime: DashboardRuntime, quiet: bool = True) -> type[BaseHTT
                         runtime.set_stepper_brushless_pulse(parse_body(self))
                     )
                 elif path == "/api/stepper/home":
-                    self._send_json(runtime.home_stepper(parse_body(self)))
+                    self._send_json(runtime.home_stepper(parse_motion_body(self)))
                 elif path == "/api/stepper/control-mode":
                     self._send_json(
                         runtime.set_stepper_control_mode(parse_body(self))
                     )
                 elif path == "/api/stepper/local-run":
-                    self._send_json(runtime.set_stepper_local_run(parse_body(self)))
+                    self._send_json(runtime.set_stepper_local_run(parse_motion_body(self, allow_stop=True)))
                 elif path == "/api/stepper/speed":
                     self._send_json(runtime.set_stepper_speed(parse_body(self)))
                 elif path == "/api/stepper/dro-zero":
@@ -180,8 +193,8 @@ def build_handler(runtime: DashboardRuntime, quiet: bool = True) -> type[BaseHTT
                 )
             except RuntimeError as exc:
                 payload = {"error": str(exc)}
-                if getattr(exc, "outcome", None) == "unconfirmed":
-                    payload["outcome"] = "unconfirmed"
+                if getattr(exc, "outcome", None) in ("unconfirmed", "superseded"):
+                    payload["outcome"] = exc.outcome
                 self._send_json(payload, status=HTTPStatus.CONFLICT)
 
         def _send_html(self, body: str) -> None:

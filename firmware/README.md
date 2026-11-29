@@ -1,9 +1,26 @@
-# Controllino IO (firmware 1.6.4)
+# Controllino IO (firmware 1.6.5)
 
 All three motor builds use the LinACE encoder and expanded IO by default.
 USB and Ethernet share the same V1 motor commands and compact JSON telemetry.
 Native Ethernet now uses a persistent TCP stream; install firmware 1.6.0 before
-using the updated Ethernet dashboard. USB remains compatible with older firmware.
+using the updated Ethernet transport. The current dashboard requires 1.6.5 for
+stepper starts on either transport; telemetry and Stop remain usable with older firmware.
+
+Firmware 1.6.5 advertises the unsigned `mg` motion generation. Run (`R1`/`R-1`),
+Move (`G`) and Home (`H`) commands must append `|<mg>` to the ordinary V1 line,
+for example `@17 V1 R1|2`. The token is captured when the request is created,
+not refreshed when a delayed request reaches the writer. Accepted starts consume
+the token. Stop, E-stop, limits, completed moves and new TCP connections advance
+it too. Missing, malformed or stale tokens return `motion_stale` and never start
+motion. `V1 X`, `V1 R0` and `V1 E1` require no token; `R0` stops regardless of
+mode or transport ownership. Tokens never change speed, pulse counts or timer
+rates. The dashboard independently cancels older pending starts on Stop and
+prevents late browser responses from restoring an old running display.
+
+HTTP starts carry `motion_token` from `sample.stepper_motion_token` and
+`motion_epoch` from `sample.stepper_motion_epoch`, both captured before dispatch.
+Stop requires neither. Older clients sending unfenced starts are rejected;
+update the firmware and restart the dashboard together. Spreadsheet syntax is unchanged.
 STEP uses Timer3 hardware PWM on X1 DO1 / Arduino D3 (OC3C), approximately
 50% duty, with the existing 250 ms driver-enable delay. Interrupts count falling
 edges and stop a positional move at the final period boundary; they do not

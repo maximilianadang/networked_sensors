@@ -81,8 +81,14 @@ class FirmwarePeer:
                         identity, command = raw.decode().split(' ', 1)
                         identity = int(identity[1:])
                         self.requests.append((identity, command))
+                        command, separator, epoch = command.partition('|')
+                        motion_start = command.startswith(('V1 G', 'V1 H')) or command in ('V1 R1', 'V1 R-1')
+                        stale = motion_start and (not separator or int(epoch) != self.payload['mg'])
                         rejected = self.reject(command) if callable(self.reject) else self.reject
+                        rejected = rejected or stale
                         if not rejected:
+                            if motion_start or command in ('V1 X', 'V1 R0', 'V1 E1'):
+                                self.payload['mg'] += 1
                             if command in ('V1 M0', 'V1 M1'):
                                 self.payload.update(m=int(command[-1]), st=5 if command[-1]=='1' else 0)
                             elif command.startswith('V1 L'):
@@ -92,13 +98,21 @@ class FirmwarePeer:
                                 delta, speed, identity_move = map(int, command[4:].split(','))
                                 self.payload.update(c=identity_move, g=delta, csps=speed, mv=1, st=4,
                                                     sps=speed if delta > 0 else -speed)
+                            elif command.startswith('V1 R'):
+                                direction = int(command[4:])
+                                self.payload.update(mv=int(bool(direction)), st=1 if direction else 0,
+                                                    en=int(bool(direction)), sps=direction * self.payload['csps'])
+                            elif command == 'V1 X':
+                                self.payload.update(mv=0, st=7, en=0, sps=0)
                         if self.disconnect:
                             connection.close()
                             break
-                        ack = dict(v=1, t='a', id=identity, ok=int(not rejected), e='busy' if rejected else 'none')
+                        ack = dict(v=1, t='a', id=identity, ok=int(not rejected),
+                                   e='motion_stale' if stale else 'busy' if rejected else 'none')
                         if self.wrong_ack:
                             self.send(connection, dict(ack, id=identity+10000))
-                        if not self.drop_ack:
+                        drop_ack = self.drop_ack(command) if callable(self.drop_ack) else self.drop_ack
+                        if not drop_ack:
                             replies.append((now+self.delay_ack, ack))
                     if self.disconnect and self.requests:
                         break
@@ -196,6 +210,39 @@ class TcpStepperTests(unittest.TestCase):
         wait_for(source._transport_connected)
         time.sleep(.08)
         self.assertEqual(len(peer.requests), 1)
+
+    def test_controller_rejects_an_old_motion_frame_after_stop_and_accepts_new_intent(self):
+        source, peer = self.setup_source()
+        old_epoch = source.status()['stepper_motion_epoch']
+        source.stop()
+        wait_for(lambda: source.status()['stepper_motion_epoch'] != old_epoch)
+        # Bypass local cancellation to exercise the receiver's wire guard.
+        with self.assertRaises(core.MotionSupersededError):
+            source._write_command(f'V1 R1|{old_epoch}\n'.encode(), 'old run')
+        self.assertFalse(source.status()['stepper_moving'])
+        source.set_local_run(1)
+        wait_for(lambda: source.status()['stepper_moving'])
+        self.assertTrue(peer.requests[-1][1].startswith('V1 R1|'))
+        source.stop()
+        wait_for(lambda: not source.status()['stepper_moving'])
+
+    def test_stop_does_not_wait_for_an_older_motion_acknowledgement(self):
+        source, peer = self.setup_source(drop_ack=lambda command: command == 'V1 R1')
+        source.MAX_PENDING = 1  # A superseded request cannot occupy Stop's slot.
+        order = core.MotionOrder()
+        ticket = order.capture(epoch=source.status()['stepper_motion_epoch'])
+        def run():
+            with order.use(ticket):
+                source.set_local_run(1)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(run)
+            wait_for(lambda: any(command.startswith('V1 R1|') for _, command in peer.requests))
+            with order.request(stop=True):
+                source.stop()
+            with self.assertRaises(core.MotionSupersededError):
+                pending.result(timeout=.3)
+        wait_for(lambda: not source.status()['stepper_moving'])
+        self.assertEqual(peer.requests[-1][1], 'V1 X')
 
     def test_disconnect_retains_measured_values_without_authorizing_commands(self):
         source, peer = self.setup_source()

@@ -112,6 +112,7 @@
       "volts_per_count": 0.03
     }
   },
+  "recording_upload_remote": "mars_recordings:",
   "servo": {
     "displacement_deg": 180,
     "off_pulse_us": 2500
@@ -122,11 +123,11 @@
     "max_travel_mm": 277.0
   },
   "thermocouples": {
-    "tc0": "Stepper",
-    "tc1": "",
-    "tc2": "",
-    "tc3": "",
-    "tc4": "",
+    "tc0": "Airflow",
+    "tc1": "2nd stage solenoid",
+    "tc2": "general psu",
+    "tc3": "brushless/stepper psu",
+    "tc4": "stepper",
     "tc5": "",
     "tc6": "",
     "tc7": ""
