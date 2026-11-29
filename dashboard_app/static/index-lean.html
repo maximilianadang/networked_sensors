@@ -10,7 +10,7 @@
 <header class="topbar">
   <div class="status-strip" aria-live="polite">
     <span class="pill" title="Browser connection to the dashboard API stream"><span id="streamDot" class="dot warn"></span><span id="streamStatus">Dashboard connecting</span></span>
-    <span class="pill"><span id="espDot" class="dot warn"></span><span id="espStatus">ESP32</span></span>
+    <span class="pill" hidden><span id="espDot" class="dot warn"></span><span id="espStatus">ESP32</span></span>
     <span class="pill"><span id="dxDot" class="dot warn"></span><span id="dxStatus">DXMR90</span></span>
     <span class="pill"><span id="edDot" class="dot warn"></span><span id="edStatus">ED-593</span></span>
     <span class="pill"><span id="stepperDot" class="dot warn"></span><span id="stepperStatus">Motion controller</span></span>
@@ -25,6 +25,7 @@
       <button id="startRun" class="primary" type="button">Start</button>
       <button id="stopRun" class="stop" type="button">Stop</button>
       <button id="exportRun" type="button">Export</button>
+      <span id="recordingUploadStatus" role="status" aria-live="polite" hidden></span>
     </div>
     <div class="emergency-actions" aria-label="Stepper emergency stop">
       <button id="emergencyStop" class="emergency-stop" type="button"
@@ -214,7 +215,7 @@
 
     <div class="test-panels">
       <article class="thermocouple-panel">
-        <div class="panel-head"><h2>ED-593 thermocouples (°C)</h2><span class="pill" id="thermocoupleStatus" role="status">Saved</span></div>
+        <div class="panel-head"><h2>ED-593 thermocouples (°C)</h2><a id="thermocoupleDeviceSettings" target="_blank" rel="noopener noreferrer" hidden>Device settings</a><span class="pill" id="thermocoupleStatus" role="status">Saved</span></div>
         <form id="thermocoupleForm" class="thermocouple-form">
           <div id="thermocoupleReadings" class="thermocouple-readings"><p id="thermocoupleEmpty">Waiting for ED-593 channels…</p></div>
           <div class="form-actions"><button id="thermocoupleSave" type="submit" disabled>Save names</button></div>
@@ -306,7 +307,7 @@
         <p>Response age measures communication freshness; the device does not provide an individual conversion timestamp. A channel fault includes over-range, under-range, or open-wire indications.</p>
       </details>
       <div class="source-grid">
-        <section class="source-row">
+        <section class="source-row" hidden>
           <header><h3>ESP32</h3><span class="pill"><span id="espRowDot" class="dot warn"></span><span id="espRowStatus">Unknown</span></span></header>
           <dl>
             <dt>Mode</dt><dd id="espMode">--</dd>

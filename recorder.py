@@ -71,6 +71,7 @@ class RecordingPaths:
     metadata_json: Path
     summary_json: Path
     source_csvs: dict[str, Path]
+    experiment_csvs: dict[str, Path]
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -81,6 +82,7 @@ class RecordingPaths:
             "metadata_json": str(self.metadata_json),
             "summary_json": str(self.summary_json),
             "source_csvs": {key: str(path) for key, path in self.source_csvs.items()},
+            "experiment_csvs": {key: str(path) for key, path in self.experiment_csvs.items()},
         }
 
 
@@ -95,6 +97,8 @@ class FlowRunRecorder:
         run_config: Mapping[str, object],
         source_fields: Mapping[str, Sequence[str]],
         first_sample: Mapping[str, object] | None = None,
+        disabled_sources: Sequence[str] = (),
+        experiment: Mapping[str, object] | None = None,
     ) -> None:
         self.record_dir = Path(record_dir)
         self.record_dir.mkdir(parents=True, exist_ok=True)
@@ -102,11 +106,15 @@ class FlowRunRecorder:
         self.stopped_iso: str | None = None
         self.metadata = dict(metadata)
         self.run_config = dict(run_config)
+        self.experiment = ({key: value for key, value in experiment.items()
+                            if key not in ("csv", "fail_safe_csv")} if experiment is not None else None)
         settings = self.run_config.get("system_config")
         self._pressure_descriptors = pressure_descriptors(validate_pressure_config(
             settings.get("pressure_inputs") if isinstance(settings, Mapping) else None
         ))
-        self.source_fields = {name: tuple(fields) for name, fields in source_fields.items()}
+        self._disabled_prefixes = tuple(f"{name}_" for name in disabled_sources)
+        self.source_fields = {name: tuple(fields) for name, fields in source_fields.items()
+                              if name not in disabled_sources}
         self.run_id = self._allocate_run_id(self.metadata)
         self.directory = self.record_dir / self.run_id
         self.directory.mkdir(parents=True, exist_ok=False)
@@ -121,6 +129,8 @@ class FlowRunRecorder:
             metadata_json=self.directory / "metadata.json",
             summary_json=self.directory / "summary.json",
             source_csvs=source_csvs,
+            experiment_csvs=({name: self.directory / name for name in ("main_sequence.csv", "fail_safe.csv")}
+                             if experiment is not None else {}),
         )
         self._merged_file: TextIO | None = None
         self._merged_writer: csv.DictWriter[str] | None = None
@@ -143,6 +153,9 @@ class FlowRunRecorder:
         self._open_line_flow_tracker = ActiveFlowTracker()
         self._open_line_flow_source: str | None = None
         self._controllino_flow_seen = self.run_config.get("stepper_source") in ("controllino", "controllino-usb")
+        if experiment is not None:
+            for name, key in (("main_sequence.csv", "csv"), ("fail_safe.csv", "fail_safe_csv")):
+                self.paths.experiment_csvs[name].write_text(experiment[key], encoding="utf-8")
         self._open_source_writers()
         self.write_metadata()
         if first_sample is not None:
@@ -181,7 +194,8 @@ class FlowRunRecorder:
         if self._merged_writer is not None:
             return
         leading = ["timestamp_iso", "elapsed_s", "run_elapsed_s"]
-        rest = [key for key in sample if key not in {"timestamp_iso", "elapsed_s"}]
+        rest = [key for key in sample if key not in {"timestamp_iso", "elapsed_s"}
+                and not key.startswith(self._disabled_prefixes)]
         self._merged_fieldnames = [*leading, *rest]
         self._merged_file = self.paths.merged_csv.open("w", newline="", encoding="utf-8")
         self._merged_writer = csv.DictWriter(
@@ -283,6 +297,7 @@ class FlowRunRecorder:
                 "started_iso": self.started_iso,
                 "stopped_iso": self.stopped_iso,
                 "metadata": self.metadata,
+                "experiment": self.experiment,
                 "run_config": self.run_config,
                 "paths": self.paths.as_dict(),
             },
@@ -337,6 +352,7 @@ class FlowRunRecorder:
             "merged_rows": self._row_count,
             "source_rows": dict(self._source_row_counts),
             "metadata": dict(self.metadata),
+            "experiment": self.experiment,
             "run_config": dict(self.run_config),
             "metrics": metrics,
             "paths": self.paths.as_dict(),
@@ -533,6 +549,9 @@ def resolve_artifact(record_dir: Path, run_id: str, filename: str) -> Path:
         "summary.json",
         "esp32_raw.csv",
         "dxmr90_raw.csv",
+        "ed593_raw.csv",
+        "main_sequence.csv",
+        "fail_safe.csv",
         "stepper_raw.csv",
     }
     if filename not in allowed:

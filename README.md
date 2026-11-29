@@ -31,6 +31,21 @@ an active CAN motor run continues while its backend and controller remain health
 | --- | --- |
 | `--host 127.0.0.1` | Only the computer running the dashboard |
 | `--host 0.0.0.0` | Any of that computer's network interfaces, including Ethernet and Wi-Fi |
+| `--share` | Only this computer's connected Tailscale IPv4 interface; other devices must be authorized on that Tailscale network |
+
+For Tailscale sharing (preferred), run:
+
+```sh
+python3 dashboard.py --share --port 8000
+```
+
+The terminal prints the Tailscale IP and hostname to open on the other computer.
+`--share` selects the Tailscale bind address even if `--host` or `DASHBOARD_HOST`
+was set. If Tailscale is disconnected, it fails before starting device workers;
+it does not silently fall back to Wi-Fi. Local-only launches still work without
+Tailscale. Address discovery, selection, URL formatting and startup reporting
+live in `network_access.py`, maintained identically in this repository and
+`zed-x-one-rig`; neither repository imports the other.
 
 For shared access over Ethernet or the **Mars** Wi-Fi network, run one dashboard
 instance with:
@@ -48,6 +63,16 @@ a browser and share the same dashboard state and controls. There is no login;
 use a trusted private network because anyone with access can control equipment.
 
 If `--host` is omitted, the default is `0.0.0.0` unless `DASHBOARD_HOST` overrides it.
+
+On startup, the terminal prints a browser address for this computer, detected
+local-network addresses, and Tailscale's current state. When Tailscale is
+connected and the bind address permits it, it also prints **Other computer via
+Tailscale** and the Tailscale hostname. Open one of those URLs on a computer
+connected to the same Tailscale network with permission to reach this computer.
+The launcher reports access information without installing, starting or changing
+Tailscale. A localhost-only launch prints instructions to use `--share`
+for Tailscale access. Network addresses are detected at launch; after changing
+networks, relaunch to refresh the printed addresses.
 
 ### Configure the sensor-network adapter
 
@@ -189,6 +214,7 @@ appear as `--`.
   complete by firmware pulse count. The DRO independently measures actual travel.
   **Home** in Positional mode moves down to the bottom limit at the selected speed.
   **Set top zero** saves the current DRO position as the display reference.
+  In Directional mode, press **Apply Motor Speed** after editing the speed field.
 - **AK80-6 CAN motor:** enter target RPM, then **Start** or **Apply speed**.
   Its **Stop** ramps a dashboard-owned run to zero before releasing torque.
   Measured RPM, current and temperature update from telemetry.
@@ -197,6 +223,22 @@ appear as `--`.
 - **Interlocks:** the top and bottom limit switches block piston travel toward
   their respective endpoints while active. These protections run in firmware.
   The dashboard **E-STOP** requests the controller's software emergency stop.
+
+Stepper motion requires Controllino firmware **1.6.5** with the updated dashboard.
+Stop cancels older pending Run, Move and Home requests. Firmware also rejects
+outdated motion tokens, including requests delayed in transit. A new start uses
+the current token from telemetry; there is no added command round trip or dwell.
+CSV files need no additional columns. Older firmware remains readable and Stop
+remains available, but starting stepper motion requires the update.
+
+Motion requests and transmission/outcome events are logged even when recording
+is off in `recordings/motion_commands.jsonl` (under `--record-dir` if changed).
+Entries include UTC timestamps, dashboard session, command sequence, stop
+generation, firmware token and origin (HTTP client address or spreadsheet).
+Logging runs on a worker so disk writes do not block motion commands.
+This records command activity; the DRO remains the evidence of physical travel.
+There is no automatic stall detection: Stop disables pulses and the driver, but
+stationary DRO readings alone do not halt a run.
 
 ## Record and export
 
@@ -209,6 +251,63 @@ After recording stops, **Export** downloads the completed run. Files remain in
 `recordings/<run-id>/`: `merged_samples.csv`, per-source `*_raw.csv`,
 `metadata.json`, `summary.json`, and `export.csv`. Use `--record-dir PATH` to
 choose another destination.
+New recordings omit raw files and merged/export columns for sources configured
+as `off`. Older recordings keep their original files and remain downloadable.
+
+Each new dashboard recording also saves `main_sequence.csv` and `fail_safe.csv`
+from the validated program loaded when recording starts. These are separate,
+reloadable CSVs, including the configured pressure bounds and fail-safe actions.
+Unloaded browser edits are not included, and later edits do not change earlier
+recording snapshots. Metadata records the spreadsheet name, program ID, and
+experiment state at recording start, distinguishing an active experiment from a
+loaded reference during manual recording.
+
+### Automatically share completed recordings
+
+Install [rclone](https://rclone.org/install/) on the computer running the
+dashboard. Run `rclone config` to authorize a named remote through the browser.
+For Google Drive, the `mars_recordings` remote can use `root_folder_id` to select
+the shared recordings folder. An already-authorized remote needs no new login.
+Other rclone providers, including Dropbox, work through the same uploader.
+
+Set this top-level entry in `system_config.json`, keeping the other settings:
+
+```json
+"recording_upload_remote": "mars_recordings:"
+```
+
+Restart the dashboard. Leaving the value blank disables automatic uploads.
+Recordings go into the folder configured by that remote. Use the storage
+service's **Share** control to give collaborators access; uploading does not make
+the folder public. A destination path can also be specified, for example
+`mars_dropbox:networked_sensors/recordings`.
+Each recording Stop, whether from the toolbar, spreadsheet, or dashboard
+shutdown, queues that run after its CSVs, metadata and summary are finalized.
+The background worker uses one-way `rclone copy` into `<remote>/<run-id>/`,
+retaining local files and existing remote recordings. Uploads do not wait in the
+experiment queue or stop the next test from recording.
+The upload includes `main_sequence.csv` and `fail_safe.csv` alongside the sensor
+data in that same run folder. No additional cloud account or upload step is needed.
+
+The toolbar reports queued, uploading, uploaded, or pending-retry status; hover
+for an error or run ID. Transfers run one at a time, capped at one API request
+per second. Failed attempts retry after 30 seconds, then 60, 120, and so on up to
+10 minutes while the dashboard runs. Each queued run has a local `upload.json` receipt, excluded from
+the upload, so pending jobs resume after restarting the dashboard. Closing the
+dashboard interrupts an in-progress upload and leaves it queued for next launch.
+Only newly queued recordings are uploaded; existing unqueued recordings are
+left alone. Jobs retain their original destination if you later change remotes.
+
+Rclone credentials remain in its user config (`rclone config file` shows the
+location), outside the repository. Configure and authorize rclone separately on
+each computer that records; browser-only collaborators need no rclone setup.
+
+Google's shared rclone app has a project-wide request quota shared with other
+users. Throttling limits our traffic but cannot guarantee spare capacity in that
+shared quota; the queue retries these failures. Rclone also reports that its
+shared Google app is being retired during 2026. If shared-app access stops,
+that remote will need its own [Google OAuth client](https://rclone.org/drive/#making-your-own-client-id)
+or another provider; completed local recordings remain available meanwhile.
 
 ## Run a spreadsheet experiment
 
@@ -222,11 +321,13 @@ spreadsheet**. Loading validates its columns, applicable fields and numeric
 bounds before any rows execute. **Edit CSV** allows direct editing followed by
 another **Load spreadsheet**.
 
-The default example records the run, starts the CAN motor at **250 RPM**, opens
+The default example records the run, enables an **AI10 0–20 mbar pressure guard**,
+starts the CAN motor at **250 RPM**, opens
 solenoids **1, 2, 3** with **1-second waits** between starts, selects Positional
 mode, and moves the piston **up at 2 mm/s for a nominal 5 seconds** (10 mm).
 After pulse-count completion it waits **5 seconds**, closes valves **3, 2, 1**,
-ramps the CAN motor to zero, and stops recording. Ensure the requested travel is
+ramps the CAN motor to zero, disables the guard, and stops recording. The guard
+remains active throughout the intervening actions and waits. Ensure the requested travel is
 available before starting it.
 
 Rows execute in spreadsheet order while sensor acquisition continues.
@@ -280,7 +381,12 @@ stepper halt requires firmware **1.6.4**. Pressure checks use `device=AI10` (or
 another pressure terminal), `min_mbar`/`max_mbar` for low pressure, or
 `min_psi`/`max_psi` for high pressure. Use `set_point=on` to monitor through later
 rows and an explicit `off` row to disable the monitor on the successful path.
-No operating pressure threshold is supplied by default.
+The default main CSV includes the AI10 guard at 0–20 mbar, with an explicit
+disable row before recording stops. Its freshness and health cells are blank,
+so it checks the pressure value only. Both startup and **Use example** read this
+same file. Browser edits are separate drafts and do not modify that repository
+file; after changing the file, use **Use example → Load spreadsheet** to replace
+the currently loaded procedure. Restarting also loads that default.
 
 For example, an AI10 guard with `min_mbar=0`, `max_mbar=20` and `set_point=on`
 checks immediately, then remains active during later actions and waits until an
@@ -305,7 +411,12 @@ physical input numbers. Enter a component name beside a reading and click
 **Save names**; names are saved and included in recording metadata.
 
 To add a probe, enable its input and select its matching thermocouple type on
-the ED-593, then restart the dashboard. Temperatures and faults keep updating
+the ED-593, then restart the dashboard. The thermocouple panel header's **Device
+settings** link opens the manufacturer's web interface in a new tab, using the
+configured ED-593 host (normally `http://10.77.0.11/`). In **Thermocouple Inputs**,
+enable the channel and select the probe's actual type. The browser must be able
+to reach the sensor network directly; a dashboard connection over Tailscale alone
+does not provide that route. Temperatures and faults keep updating
 between discoveries. The dashboard reads device settings without changing them.
 
 Low-pressure inputs **P1–P4, P8 (AI08) and P9 (AI09)** use **millibar (mbar)** in readings, charts and

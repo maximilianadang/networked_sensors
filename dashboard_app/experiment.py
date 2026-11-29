@@ -1310,3 +1310,16 @@ class ExperimentRunner:
             "results": self.results,
             "events": self.events,
         })
+
+    def recording_snapshot(self) -> dict[str, object]:
+        """Freeze loaded, validated definitions, independently of editor drafts."""
+        def serialize(program: tuple[ExperimentAction, ...]) -> str:
+            output = StringIO()
+            writer = csv.DictWriter(output, fieldnames=CSV_COLUMNS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(action.as_dict() for action in program)
+            return output.getvalue()
+
+        return {"name": self.name, "program_id": self.program_id,
+                "state_at_recording_start": self.state,
+                "csv": serialize(self.program), "fail_safe_csv": serialize(self.fail_safe_program)}

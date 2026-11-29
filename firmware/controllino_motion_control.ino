@@ -27,6 +27,7 @@
 #include "directional_limits.h"
 #include "stepper_pwm_avr.h"
 #include "stream_io.h"
+#include "motion_fence.h"
 #include "ethernet_stream.h"
 static_assert(PIN_STEP == 3, "Timer3 OC3C STEP requires Arduino D3");
 #if CONTROLLINO_AUX_KIND == AUX_BACKEND_CUBEMARS
@@ -132,12 +133,14 @@ unsigned int commandId = 0;
 unsigned long enabledAtMs = 0, ownerAtMs = 0, lastStatusMs = 0;
 bool statusPending = false;
 const char *reason = "boot", *error = "none";
+MotionFence motionFence;
 
 void halt(State next, const char *why, bool clearLocal = true) {
   stopPulses();
   digitalWrite(PIN_ENABLE, DRIVER_DISABLED);
   driverEnabled = false;
   if (clearLocal) localCommand = 0;
+  motionFence.advance();
   state = estop ? ESTOPPED : next;
   reason = why;
 }
@@ -216,8 +219,9 @@ void processCommand(char *line, byte source) {
 #endif
     solenoids.allOff(); halt(ESTOPPED, "emergency_stop"); return;
   }
-  if (!strcmp(line, "V1 X")) {
-    halt(ABORTED, "operator_stop"); return;
+  if (!strcmp(line, "V1 X") || !strcmp(line, "V1 R0")) {
+    const bool localStop = !strcmp(line, "V1 R0") && mode == LOCAL_SPEED;
+    halt(localStop ? LOCAL_STOPPED : ABORTED, localStop ? "run_off" : "operator_stop"); return;
   }
   // Torque release is available to either transport, even while faulted/E-stopped.
   if (!strcmp(line, "V1 C0")) {
@@ -418,6 +422,7 @@ void writeStatus(Print &out, bool ack = false, uint32_t requestId = 0) {
 #endif
   out.print(F(",\"net\":\"tcp\",\"hc\":1"));
   out.print(F(",\"mv\":")); out.print(moving()); out.print(F(",\"st\":")); out.print(state);
+  out.print(F(",\"mg\":")); out.print(motionFence.epoch());
   out.print(F(",\"p\":")); out.print(position()); out.print(F(",\"g\":")); out.print(target);
   out.print(F(",\"c\":")); out.print(commandId); out.print(F(",\"o\":")); out.print(owner);
   out.println('}');
@@ -435,7 +440,14 @@ void receiveCommand(StreamIO::Line &reader, StreamIO::Output &output, char c, by
   char *line = reader.data();
   if (result == StreamIO::Line::TOO_LONG) reject("command_too_long");
   else if (!StreamIO::request(line, id)) reject("request_id_invalid");
-  else processCommand(line, source);
+  else {
+    const bool start = MotionFence::starts(line);
+    if (start && !motionFence.permits(line)) reject("motion_stale");
+    else {
+      processCommand(line, source);
+      if (start && accepted) motionFence.advance();
+    }
+  }
   StreamIO::Frame<StreamIO::ACK_BYTES> &reply = output.reply();
   reply.clear(); writeStatus(reply, true, id);
   if (!output.commitReply() && source == OWNER_NETWORK) network.close();
@@ -462,6 +474,7 @@ void serviceNetwork() {
     if (network.connected()) EthernetStream::close(incoming);
     else {
       network.close(); network.client = incoming;
+      motionFence.advance(); // Old connection's motion tokens cannot be reused.
       networkLine.clear(); networkOutput.clear();
     }
   }

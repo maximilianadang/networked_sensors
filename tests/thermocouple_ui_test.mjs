@@ -7,7 +7,7 @@ class Element {
   appendChild(child) { this.children.push(child); }
   setAttribute(name, value) { this[name] = value; }
 }
-const nodes = Object.fromEntries(["thermocoupleForm", "thermocoupleReadings", "thermocoupleStatus", "thermocoupleEmpty", "thermocoupleSave"]
+const nodes = Object.fromEntries(["thermocoupleForm", "thermocoupleReadings", "thermocoupleStatus", "thermocoupleEmpty", "thermocoupleSave", "thermocoupleDeviceSettings"]
   .map(id => [id, new Element()]));
 globalThis.document = {getElementById: id => nodes[id], createElement: () => new Element(), querySelector: () => null};
 const {createThermocoupleComponent, API} = await import("../dashboard_app/static/app-lean.js");
@@ -32,6 +32,17 @@ check(nodes.thermocoupleEmpty.textContent === "ED-593 is off." && nodes.thermoco
   "An offline source with no discovery must show its empty state");
 component.render(healthy);
 check(value(0) === "0.00" && value(3) === "23.00", "Zero and all four healthy values must display");
+component.render(healthy, "10.77.0.11");
+check(nodes.thermocoupleDeviceSettings.href === "http://10.77.0.11/" && !nodes.thermocoupleDeviceSettings.hidden,
+  "The header link must target the configured device web server, not ASCII port 9500");
+component.render(healthy, "ed593.lab.example");
+check(nodes.thermocoupleDeviceSettings.href === "http://ed593.lab.example/",
+  "The link must follow a changed device host instead of hardcoding this laptop's sensor address");
+component.render(healthy, "fd00::11");
+check(nodes.thermocoupleDeviceSettings.href === "http://[fd00::11]/", "IPv6 device links must use brackets");
+component.render({ed593_mode: "off"}, "10.77.0.11");
+check(nodes.thermocoupleDeviceSettings.hidden, "An off source must not advertise device administration");
+component.render(healthy);
 check(visible().join() === "tc0,tc1,tc2,tc3", "Only reported enabled inputs are initially displayed");
 check(!visible().includes("tc7"), "A named disabled channel must stay hidden");
 input(0).value = "Draft <component>";

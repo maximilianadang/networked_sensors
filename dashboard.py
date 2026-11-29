@@ -21,6 +21,7 @@ import supervisor_core as core
 from dashboard_app import DashboardRuntime, DashboardServer, build_handler
 from dashboard_app.runtime import DEFAULT_HISTORY_LIMIT, DEFAULT_STALE_AFTER_S
 from dashboard_app.system_config import DEFAULT_SYSTEM_CONFIG_PATH
+from network_access import startup_message, tailscale_host, tailscale_status
 from recorder import DEFAULT_RECORD_DIR
 
 # CLI name, default, choices. Types come from defaults; names normally map
@@ -87,6 +88,7 @@ def parse_args(argv=None):
         )
     parser.add_argument("--ed593-checksum", action="store_true", help="use DCON checksums (must match device configuration)")
     parser.add_argument("--verbose-http", action="store_true", help="log HTTP requests")
+    parser.add_argument("--share", action="store_true", help="share only over Tailscale; print browser addresses")
     env_args = [
         f"--{name}={os.environ[env]}"
         for name, env in ENV_OPTIONS.items() if os.environ.get(env)
@@ -116,12 +118,16 @@ def main(argv=None):
     settings = vars(parse_args(argv))
     host, port = settings.pop("host"), settings.pop("port")
     quiet = not settings.pop("verbose_http")
+    share = settings.pop("share")
     runtime = None
     try:
+        access_status = tailscale_status()
+        if share:
+            host, _ = tailscale_host(access_status)
         runtime = DashboardRuntime(**{RUNTIME_NAMES.get(k, k): v for k, v in settings.items()})
         with DashboardServer((host, port), build_handler(runtime, quiet=quiet)) as server:
             runtime.start()
-            print(f"Serving flow-management dashboard at http://{host}:{port}/", file=sys.stderr)
+            print(startup_message(host, port, status=access_status), file=sys.stderr)
             server.serve_forever()
     except KeyboardInterrupt:
         pass

@@ -11,6 +11,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .recording_upload import validate_remote
+
 try:
     from ..supervisor_core import validate_servo_settings
     from ..controllino_io import validate_pressure_config
@@ -42,6 +44,7 @@ DEFAULT_SYSTEM_CONFIG: dict[str, object] = {
     "pressure_inputs": validate_pressure_config(),
     # Names follow physical inputs; live telemetry determines which rows appear.
     "thermocouples": {channel: "" for channel in ED593_CHANNELS},
+    "recording_upload_remote": "",
 }
 
 
@@ -111,6 +114,7 @@ class SystemConfig:
         normalized["pressure_inputs"] = validate_pressure_config(payload.get("pressure_inputs"))
         normalized["thermocouples"] = {**DEFAULT_SYSTEM_CONFIG["thermocouples"],
                                      **self._validate_thermocouples(payload.get("thermocouples", {}))}
+        normalized["recording_upload_remote"] = validate_remote(payload.get("recording_upload_remote", ""))
         return normalized
 
     @staticmethod
@@ -191,6 +195,11 @@ class SystemConfig:
     def stepper_dro_kind(self) -> str | None:
         with self._lock:
             return self._values["stepper"]["dro_kind"]
+
+    @property
+    def recording_upload_remote(self) -> str:
+        with self._lock:
+            return self._values["recording_upload_remote"]
 
     @property
     def pressure_inputs(self) -> dict[str, dict]:

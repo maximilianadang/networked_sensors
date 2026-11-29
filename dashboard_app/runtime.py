@@ -13,6 +13,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
@@ -27,6 +28,7 @@ except ImportError:  # pragma: no cover - direct dashboard.py execution
     from controllino_io import pressure_descriptors, transform_pressure_sample, transform_pitot_sample
 
 from .system_config import SystemConfig
+from .recording_upload import RecordingUploader
 from .experiment import ActuatorAction, ExperimentRunner, MoveStepperAction, RequestedStateAction, StepperModeAction, StepperHaltAction, source_adapter_name
 
 
@@ -282,6 +284,7 @@ class DashboardRuntime:
             **self.ed593_settings,
         )
         self.devices = core.DeviceControls(self.sources)
+        self.devices.motion.log_path = self.record_dir / "motion_commands.jsonl"
         self.merger = SourceMerger(self.sources, stale_after_s=stale_after_s)
         self.history: deque[dict[str, object]] = deque(maxlen=history_limit)
         self.metadata = dict(DEFAULT_METADATA)
@@ -299,6 +302,7 @@ class DashboardRuntime:
         # This display-only reference survives dashboard and transport restarts.
         # It is never sent to the motion controller.
         self.system_config = SystemConfig(system_config_path)
+        self.recording_uploader = RecordingUploader(self.record_dir, self.system_config.recording_upload_remote)
         self.metadata.update(self._thermocouple_metadata())
         self.sequence = 0
         self._dro_velocity_samples: deque[tuple[float, float, int]] = deque()
@@ -332,6 +336,7 @@ class DashboardRuntime:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self.recording_uploader.start()
         self._thread = threading.Thread(target=self._run, name="dashboard-runtime", daemon=True)
         self._thread.start()
         self._cubemars_thread = threading.Thread(
@@ -357,9 +362,11 @@ class DashboardRuntime:
             self.experiment.on_io_event(time.monotonic() - self.monotonic0)
         if self.recording:
             self.set_recording(False)
+        self.recording_uploader.close()
         for source in self.sources:
             if hasattr(source, "close"):
                 source.close()  # type: ignore[attr-defined]
+        self.devices.motion.close()
 
     def _run(self) -> None:
         next_emit = time.monotonic()
@@ -374,6 +381,7 @@ class DashboardRuntime:
     def _poll_locked(self, elapsed_s: float) -> None:
         timestamp = self.start_time + timedelta(seconds=elapsed_s)
         self.latest = self.merger.poll(elapsed_s, timestamp)
+        self.latest["stepper_motion_token"] = self.devices.motion.token
         transform_pressure_sample(self.latest, self.system_config.pressure_inputs)
         transform_pitot_sample(self.latest)
         self._apply_stepper_dro_zero_locked(self.latest)
@@ -604,6 +612,7 @@ class DashboardRuntime:
                 self.recorder.status_payload() if self.recorder is not None else None
             ),
             "latest_recording": self.latest_recording,
+            "recording_upload": self.recording_uploader.status(),
         }
 
     def state(self) -> dict[str, object]:
@@ -671,6 +680,12 @@ class DashboardRuntime:
             self._request_experiment_state(action)
             return {"command_sent_s": self._experiment_now_s()}
         sample = dict(self.latest or {})
+        motion = None
+        if isinstance(action, (MoveStepperAction, StepperHaltAction)):
+            motion = self.devices.motion.capture(
+                stop=isinstance(action, StepperHaltAction),
+                epoch=self.devices.status(sample).get("stepper_motion_epoch"), origin="spreadsheet",
+                connection=self.devices.sources.get('stepper'))
         count = len(action.devices) if isinstance(action, ActuatorAction) else 1
         state = {"sent_s": None, "remaining": count}
 
@@ -681,7 +696,11 @@ class DashboardRuntime:
 
         def dispatch():
             with core.observe_command_sends(sent):
-                request = self._request_experiment_state(action, sample)
+                if motion is None:
+                    request = self._request_experiment_state(action, sample)
+                else:
+                    with self.devices.motion.use(motion):
+                        request = self._request_experiment_state(action, sample)
             if state["sent_s"] is None:
                 # Simulation/no-op controls do not write to a transport.
                 state["sent_s"] = self._experiment_now_s()
@@ -693,10 +712,13 @@ class DashboardRuntime:
 
     def _submit_experiment_stop(self, action: MoveStepperAction) -> Future:
         self._experiment_cancel.set()
-        # Same queue preserves dispatch-before-stop ordering even when a move
-        # request is still awaiting its acknowledgement at monitor failure.
-        return self._track_experiment_io(self._experiment_executor.submit(
-            self._abort_experiment_state, action))
+        motion = self.devices.motion.capture(stop=True, origin="spreadsheet")
+        def stop():
+            with self.devices.motion.use(motion):
+                return self._abort_experiment_state(action)
+        # Retire the cancelled request before the queued Stop. Unsent motion
+        # has already been invalidated, including a worker waiting for an ACK.
+        return self._track_experiment_io(self._experiment_executor.submit(stop))
 
     def _require_experiment_io_idle(self) -> None:
         if self._experiment_can_token and self.experiment.state != "running":
@@ -860,6 +882,8 @@ class DashboardRuntime:
                     metadata=self.metadata,
                     run_config=self.run_config_locked(),
                     source_fields=source_fields,
+                    disabled_sources=tuple(source.name for source in self.sources if source.mode == "off"),
+                    experiment=self.experiment.recording_snapshot(),
                     first_sample=self.latest if include_latest else None,
                 )
                 self.recording = True
@@ -873,6 +897,7 @@ class DashboardRuntime:
                 self.recording = False
                 if recorder is not None:
                     self.latest_recording = recorder.finish(self.metadata)
+                    self.recording_uploader.enqueue(recorder.directory)
                     stopped = self.latest_recording.get("stopped_iso")
                     self.run_stopped_iso = str(stopped) if stopped is not None else None
                 else:
@@ -981,6 +1006,8 @@ class DashboardRuntime:
         """
         deadline = time.monotonic() + 1.5
         while True:
+            if (intent := core.current_motion()) is not None:
+                intent.check()
             payload = self.devices.status(self.latest)
             if receipt.confirmed(payload):
                 return payload
@@ -996,25 +1023,45 @@ class DashboardRuntime:
         if poll:
             self._poll_locked(time.monotonic() - self.monotonic0)
         payload = self._confirm_command_locked(receipt) if confirm else self.devices.status(self.latest)
+        self.latest["stepper_motion_token"] = self.devices.motion.token
+        sample = dict(self.latest, stepper_motion_epoch=payload.get("stepper_motion_epoch"))
         return {**receipt.result, **({"confirmed": False} if not confirm else {}),
-                "stepper": payload, "sample": self.latest}
+                "stepper": payload, "sample": sample}
+
+    @contextmanager
+    def _order_stepper(self, command: Callable, values: dict[str, object] | None = None):
+        kind = getattr(command, "motion_kind", None)
+        values = values or {}
+        if kind is None:
+            yield
+            return
+        stop = kind == "stop" or (kind == "run" and values.get("direction") == 0
+                                   and not isinstance(values.get("direction"), bool))
+        # Capture before the runtime/poll lock or any command I/O can wait.
+        with self.devices.motion.request(
+                stop=stop, token=values.get("motion_token"),
+                epoch=values.get("motion_epoch", self.devices.status().get("stepper_motion_epoch")),
+                connection=self.devices.sources.get('stepper')):
+            yield
 
     def _stepper_command(self, command: Callable, *args: object, poll: bool = True,
                          confirm: bool = True) -> dict[str, object]:
         """Snapshot under the runtime lock, send without it, then confirm."""
-        with self._condition:
-            current = self.devices.status(self.latest)
-        receipt = command(current, *args)
-        with self._condition:
-            return self._finish_command_locked(receipt, poll=poll, confirm=confirm)
+        with self._order_stepper(command, args[0] if args else None):
+            with self._condition:
+                current = self.devices.status(self.latest)
+            receipt = command(current, *args)
+            with self._condition:
+                return self._finish_command_locked(receipt, poll=poll, confirm=confirm)
 
     def move_stepper(self, values: dict[str, object]) -> dict[str, object]:
-        with self._condition:
-            current = self.devices.status(self.latest)
-            validated = self._validated_move_values(values)
-        receipt = self.devices.move(current, validated)
-        with self._condition:
-            return self._finish_command_locked(receipt)
+        with self._order_stepper(self.devices.move, values):
+            with self._condition:
+                current = self.devices.status(self.latest)
+                validated = self._validated_move_values(values)
+            receipt = self.devices.move(current, validated)
+            with self._condition:
+                return self._finish_command_locked(receipt)
 
     def _validated_move_values(self, values: dict[str, object]) -> dict[str, object]:
         self.devices.require_stepper("move", error="stepper source does not support motion controls")
@@ -1034,11 +1081,12 @@ class DashboardRuntime:
 
     def emergency_stop_stepper(self) -> dict[str, object]:
         """Send BEFORE taking the runtime lock, so a slow poll cannot delay E-STOP."""
-        self._disarm_cubemars()
-        receipt = self.devices.emergency_stop(self.devices.status())
-        with self._condition:
-            # Real adapters confirm from their independent status readers; simulation polls.
-            return self._finish_command_locked(receipt, poll=receipt.matches is None)
+        with self._order_stepper(self.devices.emergency_stop):
+            self._disarm_cubemars()
+            receipt = self.devices.emergency_stop(self.devices.status())
+            with self._condition:
+                # Real adapters confirm from their independent status readers; simulation polls.
+                return self._finish_command_locked(receipt, poll=receipt.matches is None)
 
     def reset_stepper_emergency_stop(self) -> dict[str, object]:
         return self._stepper_command(self.devices.reset_emergency_stop)

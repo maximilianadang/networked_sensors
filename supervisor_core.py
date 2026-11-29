@@ -33,6 +33,7 @@ except ImportError:  # Windows can use the network transports without Unix USB I
 
 from read_ed593_ascii import DEFAULT_HOST as DEFAULT_ED593_HOST, DEFAULT_PORT as DEFAULT_ED593_PORT
 from controllino_io import CONTROLLINO_RELAYS, PRESSURE_INPUTS, SOLENOID_COUNT, pressure_fields
+from motion_order import MotionOrder, MotionIntent, MotionSupersededError, current_motion, ordered_control
 
 
 _command_send_observer: ContextVar[Callable[[], None] | None] = ContextVar("command_send_observer", default=None)
@@ -370,6 +371,8 @@ class CommandReceipt:
             return True
         error = getattr(self.source, "pending_command_error", None)
         if error:
+            if error == "motion_stale":
+                raise MotionSupersededError("motion controller rejected an outdated motion request")
             raise RuntimeError(f"motion controller rejected {self.description}: {error}")
         return status.get("stepper_status_sequence") != self.before_sequence and self.matches(status)
 
@@ -384,6 +387,7 @@ class DeviceControls:
 
     def __init__(self, sources: list[SourceAdapter]) -> None:
         self.sources = {source.name: source for source in sources}
+        self.motion = MotionOrder()
 
     def require_stepper(self, *capabilities: str, error: str) -> SourceAdapter:
         stepper = self.sources.get("stepper")
@@ -408,6 +412,7 @@ class DeviceControls:
             matches = None
         return CommandReceipt(stepper, current.get("stepper_status_sequence"), description, matches, result)
 
+    @ordered_control("start")
     def move(self, current: dict[str, object], values: dict[str, object]) -> CommandReceipt:
         stepper = self.require_stepper("move", error="stepper source does not support motion controls")
         travel_mm = values["distance_mm"]  # Positive magnitude checked against application travel settings.
@@ -429,11 +434,13 @@ class DeviceControls:
             travel_mm=travel_mm, resolved_direction=direction, signed_distance_mm=signed_distance,
         )
 
+    @ordered_control("stop")
     def stop(self, current: dict[str, object]) -> CommandReceipt:
         stepper = self.require_stepper("move", error="stepper source does not support motion controls")
         stepper.stop()
         return self._receipt(stepper, current, "Stop", lambda p: p.get("stepper_moving") is False)
 
+    @ordered_control("stop")
     def emergency_stop(self, current: dict[str, object]) -> CommandReceipt:
         stepper = self.require_stepper(
             "emergency_stop", "reset_emergency_stop", error="stepper source does not support software E-STOP",
@@ -480,6 +487,7 @@ class DeviceControls:
             confirmed=True, requested_control_mode=mode,
         )
 
+    @ordered_control("run")
     def local_run(self, current: dict[str, object], values: dict[str, object]) -> CommandReceipt:
         stepper = self.require_stepper(
             "set_local_run", error="software run controls require the Controllino Ethernet source",
@@ -497,6 +505,7 @@ class DeviceControls:
             always=True, confirmed=True, direction=direction,
         )
 
+    @ordered_control("start")
     def home(self, current: dict[str, object], values: dict[str, object] | None = None) -> CommandReceipt:
         stepper = self.require_stepper("home", error="stepper source does not support Home")
         if stepper.mode.startswith("controllino"):
@@ -1382,6 +1391,7 @@ class UsbStepperSource:
         self.baud = baud
         self.last_error: str | None = None
         self._fd: int | None = None
+        self._motion_connection = 0
         self._buffer = b""
         self._next_open_attempt_s = 0.0
         self._last_values: dict[str, float | int | bool | str | None] | None = None
@@ -1922,6 +1932,7 @@ class UsbStepperSource:
             return False
         assert fd is not None
         self._fd = fd
+        self._motion_connection += 1
         self._buffer = b""
         self.last_error = None
         return True
@@ -1933,6 +1944,7 @@ class UsbStepperSource:
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
+            self._motion_connection += 1
 
     def _disconnect(self, message: str) -> None:
         self.close()
@@ -1996,6 +2008,8 @@ class UsbStepperSource:
         # cross-source poll lock, so it may race another HTTP command at this
         # boundary; each line must still reach the firmware intact.
         with self._command_lock:
+            if (intent := current_motion()) is not None:
+                intent.check()
             self.pending_command_error = None
             if self._fd is None:
                 raise RuntimeError("USB stepper is not connected")
@@ -2007,7 +2021,21 @@ class UsbStepperSource:
             if written != len(command):
                 self._disconnect(f"{self.port}: incomplete USB command write")
                 raise RuntimeError(f"USB stepper {description} command was incomplete")
+            if intent is not None:
+                intent.order.record(intent, "sent", command=command.decode("ascii").strip(), transport="usb")
             _command_sent()
+
+    def _write_motion_command(self, command: bytes, description: str,
+                              values: Mapping[str, object]) -> None:
+        intent = current_motion()
+        if intent is not None:
+            intent.check()
+        if self.mode == "controllino":
+            epoch = intent.epoch if intent is not None else values.get("stepper_motion_epoch")
+            if type(epoch) is not int or not 1 <= epoch <= 0xFFFFFFFF:
+                raise RuntimeError("Update Controllino firmware to 1.6.5 before starting motion; Stop remains available")
+            command = command.rstrip(b"\r\n") + f"|{epoch}\n".encode("ascii")
+        self._write_command(command, description)
 
     def set_speed(self, speed_mm_s: object) -> Mapping[str, float | int | bool | str | None]:
         """Set manual-mode speed without starting or choosing motion."""
@@ -2060,7 +2088,7 @@ class UsbStepperSource:
             if values.get("stepper_moving") or values.get("stepper_driver_enabled") or values.get("stepper_state") == "homing":
                 raise RuntimeError("stepper is busy")
             sps = self._manual_speed_sps(speed_mm_s)
-            self._write_command(f"V1 H{sps}\n".encode("ascii"), "Home")
+            self._write_motion_command(f"V1 H{sps}\n".encode("ascii"), "Home", values)
             return self.status()
         if not values.get("stepper_local_enabled"):
             raise RuntimeError("turn D4 ON to arm Home")
@@ -2169,7 +2197,7 @@ class UsbStepperSource:
         self._command_names[wire_id] = resolved_name
         self.pending_command_id = resolved_name
         command = f"V1 G{delta_steps},{speed_sps},{wire_id}\n".encode("ascii")
-        self._write_command(command, "move")
+        self._write_motion_command(command, "move", values)
         return dict(self.status(), command_id=resolved_name)
 
     def _validate_move_authority(
@@ -2485,6 +2513,7 @@ class _StreamRequest:
     sent: Future = field(default_factory=Future)
     acknowledged: Future = field(default_factory=Future)
     offset: int = 0
+    motion: MotionIntent | None = None
 
 
 class TcpStepperSource(BackgroundStepperSource):
@@ -2522,6 +2551,7 @@ class TcpStepperSource(BackgroundStepperSource):
     def _disconnect_stream(self, message: str) -> None:
         with self._state_lock:
             connection, self._socket = self._socket, None
+            self._motion_connection += 1
             pending = list(self._requests.values())
             self._requests.clear()
             self._outbound.clear()
@@ -2559,7 +2589,8 @@ class TcpStepperSource(BackgroundStepperSource):
                 error = str(payload.get("e") or "rejected")
                 # Synchronous ACK outcomes belong to this caller. A shared
                 # rejection flag would poison other callers' state receipts.
-                request.acknowledged.set_exception(RuntimeError(f"motion controller rejected command: {error}"))
+                failure = MotionSupersededError if error == "motion_stale" else RuntimeError
+                request.acknowledged.set_exception(failure(f"motion controller rejected command: {error}"))
 
     def _write_command(self, command: bytes, description: str) -> None:
         self._require_connected()
@@ -2567,8 +2598,12 @@ class TcpStepperSource(BackgroundStepperSource):
         if not line.startswith(b"V1 ") or b"\n" in line or b"\r" in line:
             raise ValueError("A stream request must contain one V1 command")
         with self._state_lock:
+            intent = current_motion()
+            if intent is not None:
+                intent.check()
             if self._socket is None or self.last_error:
                 raise RuntimeError("Controllino TCP stream is disconnected")
+            self._discard_superseded_locked()
             if len(self._requests) >= self.MAX_PENDING:
                 raise RuntimeError("Controllino command queue is full")
             identity = self._next_request_id
@@ -2576,15 +2611,18 @@ class TcpStepperSource(BackgroundStepperSource):
             frame = f"@{identity} ".encode("ascii") + line + b"\n"
             if len(frame) > 64:
                 raise ValueError("V1 command exceeds the controller's line capacity")
-            request = _StreamRequest(identity, frame)
+            request = _StreamRequest(identity, frame, motion=intent)
             self._requests[identity] = request
             self._outbound.append(request)
             self.pending_command_error = None
+            if intent is not None:
+                intent.order.record(intent, "queued", command=line.decode("ascii"), request_id=identity,
+                                    transport="tcp")
         deadline = time.monotonic() + self.timeout
         try:
-            request.sent.result(timeout=max(0, deadline-time.monotonic()))
+            self._wait_request(request.sent, request, deadline)
             _command_sent()  # In the caller's context, after the complete frame was sent.
-            request.acknowledged.result(timeout=max(0, deadline-time.monotonic()))
+            self._wait_request(request.acknowledged, request, deadline)
         except FutureTimeout as exc:
             if not request.sent.done():
                 # Cancel a blocked/partial write by abandoning this connection;
@@ -2594,6 +2632,41 @@ class TcpStepperSource(BackgroundStepperSource):
         finally:
             with self._state_lock:
                 self._requests.pop(identity, None)
+
+    @staticmethod
+    def _wait_request(future: Future, request: _StreamRequest, deadline: float) -> None:
+        while True:
+            if request.motion is not None:
+                request.motion.check()
+            remaining = deadline - time.monotonic()
+            try:
+                future.result(timeout=max(0, min(remaining, .05)))
+                return
+            except FutureTimeout:
+                if remaining <= 0:
+                    raise
+
+    def _discard_superseded_locked(self) -> None:
+        cancelled = {}
+        for request in (*self._requests.values(), *self._outbound):
+            if request.motion is None:
+                continue
+            try:
+                request.motion.check()
+            except MotionSupersededError as exc:
+                cancelled[request.identity] = exc
+                self._requests.pop(request.identity, None)
+                if not request.acknowledged.done():
+                    request.acknowledged.set_exception(exc)
+        retained = deque()
+        for request in self._outbound:
+            if request.identity not in cancelled or request.offset:
+                # A partial line must finish before the queued Stop; TCP
+                # preserves that order. Never discard a line's suffix.
+                retained.append(request)
+            elif not request.sent.done():
+                request.sent.set_exception(cancelled[request.identity])
+        self._outbound = retained
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -2607,6 +2680,7 @@ class TcpStepperSource(BackgroundStepperSource):
                         connection.close()
                         break
                     self._socket = connection
+                    self._motion_connection += 1
                     self.last_error = "Waiting for controller stream telemetry"
                 buffer = b""
                 last_status = time.monotonic()
@@ -2637,6 +2711,7 @@ class TcpStepperSource(BackgroundStepperSource):
                             raise ValueError("Controller stream frame is too long")
                     if writable:
                         with self._state_lock:
+                            self._discard_superseded_locked()
                             if self._socket is connection and self._outbound:
                                 request = self._outbound[0]
                                 try:
@@ -2648,6 +2723,9 @@ class TcpStepperSource(BackgroundStepperSource):
                                 request.offset += count
                                 if request.offset == len(request.frame):
                                     self._outbound.popleft()
+                                    if request.motion is not None:
+                                        request.motion.order.record(request.motion, "sent",
+                                            command=request.frame.decode("ascii").strip(), transport="tcp")
                                     request.sent.set_result(None)
                     if time.monotonic()-last_status > self.timeout:
                         raise TimeoutError("Controller telemetry stream timed out")
@@ -2701,6 +2779,7 @@ class ControllinoProtocol:
 
     mode = "controllino"  # Dashboard behavior depends on the machine, not the cable.
     expected_fields = UsbStepperSource.expected_fields + (
+        "stepper_motion_epoch",
         "stepper_dro_kind", "stepper_pressure_oversampling_mask", "stepper_pressure_capable", "stepper_pressure_sample_age_ms", "stepper_pressure_sequence",
         "stepper_firmware_version", "stepper_network_protocol", "stepper_aux_kind", "stepper_aux_pin",
         "stepper_servo_capable", "stepper_servo_enabled", "stepper_servo_pulse_us",
@@ -2736,6 +2815,9 @@ class ControllinoProtocol:
             raise ValueError("Controllino status must be a JSON object")
 
         version = payload.get("fw")
+        epoch = payload.get("mg")
+        if epoch is not None and (type(epoch) is not int or not 0 <= epoch <= 0xFFFFFFFF):
+            raise ValueError("Invalid Controllino motion generation")
         kind = payload.get("aux", "esc" if "bo" in payload else None)
         if version is not None and (not isinstance(version, str) or not version or len(version) > 32):
             raise ValueError("Controllino firmware version must be a short string")
@@ -2849,6 +2931,7 @@ class ControllinoProtocol:
         values.update(
             {
                 "stepper_firmware_version": version,
+                "stepper_motion_epoch": epoch,
                 "stepper_network_protocol": payload.get("net"),
                 "stepper_aux_kind": kind,
                 "stepper_aux_pin": payload.get("apin"),
@@ -3008,15 +3091,16 @@ class ControllinoProtocol:
         if isinstance(direction, bool) or direction not in (-1, 0, 1):
             raise ValueError("direction must be -1, 0, or 1")
         values = self._require_connected()
-        if values.get("stepper_control_mode") != "local_velocity":
+        if direction and values.get("stepper_control_mode") != "local_velocity":
             raise RuntimeError("select Local Speed mode before using software run")
         if direction and values.get("stepper_estop_latched"):
             raise RuntimeError("reset the software E-STOP before running")
         self._validate_directional_limits(values, int(direction))
-        self._write_command(
-            f"V1 R{int(direction)}\n".encode("ascii"),
-            "software run",
-        )
+        command = f"V1 R{int(direction)}\n".encode("ascii")
+        if direction:
+            self._write_motion_command(command, "software run", values)
+        else:
+            self._write_command(command, "software run")
         return self.status()
 
 

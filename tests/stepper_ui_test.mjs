@@ -35,6 +35,7 @@ globalThis.UI_CONFIG = {stepperInputs: {distanceStepMm: .1, speedStepMmS: .1, de
 globalThis.addEventListener = () => {};
 const {createStepperComponent, shortcutTargetIsGuarded} = await import("../dashboard_app/static/app-lean.js");
 let sample = {stepper_mode: "controllino", stepper_connected: true,
+  stepper_motion_epoch: 1, stepper_motion_token: "test-session:0",
   stepper_control_mode: "web_position", stepper_command_capable: true,
   stepper_direction_calibration_safe: true, stepper_mode_command_capable: true, stepper_local_enabled: false,
   stepper_d4_raw: "HIGH", stepper_moving: false,
@@ -149,3 +150,56 @@ check(nodes.get("stepperDroRawPosition").textContent === "123.45 mm",
 sample = {...sample, stepper_dro_zero_set: false}; component.render(sample);
 check(nodes.get("stepperDroPosition").textContent === "123.5 mm",
       "Unzeroed operator position uses the same precision");
+
+// A late success response must not revive the UI after a subsequent Stop.
+nodes.clear();
+let raceSample = {...local, stepper_motion_token: "session:0", stepper_motion_epoch: 1};
+const applied = [], requests = [];
+const race = createStepperComponent({getLatest: () => raceSample,
+  applySample(value) { applied.push(value); raceSample = value; },
+  limits: {min_distance_mm: .01, max_distance_mm: 1000, max_travel_mm: 277,
+    min_speed_mm_s: .1, max_speed_mm_s: 10, default_speed_mm_s: 1.5}});
+globalThis.fetch = (url, options) => new Promise(resolve => {
+  requests.push({url, body: JSON.parse(options.body), resolve});
+});
+race.render(raceSample);
+nodes.get("stepperRunForward").listeners.click[0]();
+check(requests[0].body.motion_token === "session:0" && requests[0].body.motion_epoch === 1,
+      "A motion request carries the generations visible when the operator acts");
+nodes.get("stepperRunStop").listeners.click[0]();
+check(requests[1].body.direction === 0, "Stop remains dispatchable while Run is pending");
+const stoppedSample = {...raceSample, stepper_motion_token: "session:1", stepper_motion_epoch: 2,
+  stepper_moving: false};
+requests[1].resolve(reply(true, {sample: stoppedSample})); await flush();
+requests[0].resolve(reply(true, {sample: {...local, stepper_moving: true}})); await flush();
+check(applied.length === 1 && applied[0].stepper_motion_token === "session:1" && !applied[0].stepper_moving,
+      "A late Run response cannot overwrite the stopped state");
+raceSample = {...stoppedSample, stepper_motion_epoch: null, stepper_moving: true};
+race.render(raceSample);
+check(nodes.get("stepperRunForward").disabled && !nodes.get("stepperRunStop").disabled,
+      "Older firmware cannot start motion, while Stop remains available");
+print("PASS: motion generation capture, Stop during Run, late response, and firmware capability");
+
+for (const action of ["move", "home"]) {
+  nodes.clear();
+  let current = {...baseline, stepper_motion_token: "positional:0", stepper_motion_epoch: 1};
+  const pending = [];
+  const controls = createStepperComponent({getLatest: () => current,
+    applySample(value) { current = value; },
+    limits: {min_distance_mm: .01, max_distance_mm: 1000, max_travel_mm: 277,
+      min_speed_mm_s: .1, max_speed_mm_s: 10, default_speed_mm_s: 1.5}});
+  globalThis.fetch = (url, options) => new Promise(resolve => pending.push({url, resolve}));
+  nodes.get("stepperCommandFeedback").hidden = true; // Initial HTML state.
+  controls.render(current);
+  if (action === "move") nodes.get("stepperForm").listeners.submit[0]({preventDefault() {}});
+  else nodes.get("stepperHome").listeners.click.forEach(handler => handler({detail: 1}));
+  check(pending.length === 1 && !nodes.get("stepperStop").disabled,
+        `Stop must be available before pending ${action} starts producing pulses`);
+  nodes.get("stepperStop").listeners.click.forEach(handler => handler({detail: 1}));
+  check(pending[1].url === "/api/stepper/stop", "Pending positional motion can be stopped immediately");
+  pending[1].resolve(reply(true, {sample: {...current, stepper_motion_token: "positional:1", stepper_motion_epoch: 2}}));
+  await flush();
+  pending[0].resolve(reply(false, {error: "cancelled", outcome: "superseded"})); await flush();
+  check(nodes.get("stepperCommandFeedback").hidden, "Cancelled motion is not shown as a failure after Stop");
+}
+print("PASS: Stop cancels pending Positional Move and Home");

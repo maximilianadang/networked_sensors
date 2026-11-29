@@ -28,6 +28,12 @@ The default pair is [record_motor_solenoids.csv](record_motor_solenoids.csv) and
 [record_motor_solenoids_fail_safe.csv](record_motor_solenoids_fail_safe.csv).
 **Use example** fills both fields, and each file has its own download link.
 The API accepts `csv` and `fail_safe_csv` in the same load request.
+The default main sequence includes an AI10 0–20 mbar monitor immediately after
+recording starts, before motor or valve commands, and disables it before
+recording stops. It contains **19 main rows**; the default fail safe contains
+**4 rows**. Browser edits do not overwrite these repository files. Startup and
+**Use example** both load the same default pair; after editing a default file,
+select **Use example → Load spreadsheet** to update the loaded table.
 
 A combined file with a right-hand group of `fail_safe_` columns is also accepted
 in the main field when the separate fail-safe field is blank. Loading converts

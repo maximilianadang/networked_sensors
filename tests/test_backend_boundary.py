@@ -44,7 +44,7 @@ class Controller(core.ControllinoStepperSource):
     def __init__(self):
         super().__init__("http://unused.invalid")
         self.payload = dict(v=1, t="s", d4=1, d5=1, d6=-1, d8=-1, lx=0, lp=0, ln=0,
-                            b=0, r="none", sps=0, csps=1000, aps=0, ds=1, en=0, ut=1,
+                            b=0, r="none", sps=0, csps=1000, aps=0, ds=1, en=0, ut=1, mg=1,
                             dc=0, df=0, dr=0, dd=0, da=-1, dq=0, dx=0, m=1, h=0,
                             a=1, e=0, mv=0, st=5, p=0, g=0, c=0, o=2, sol4=0,
                             fw="1.2.0", aux="servo", apin=4, sv=0, sp=2500,
@@ -63,11 +63,21 @@ class Controller(core.ControllinoStepperSource):
         return self._last_values
 
     def _write_command(self, command, description):
+        if (intent := core.current_motion()) is not None:
+            intent.check()
         self.commands.append(command)
         if not self.apply:
             return
-        code, argument = command[3:4], command[4:].strip()
+        plain, separator, epoch = command.strip().partition(b'|')
+        code, argument = plain[3:4], plain[4:].strip()
         p = self.payload
+        start = code in (b'G', b'H') or (code == b'R' and argument != b'0')
+        if start:
+            if not separator or int(epoch) != p['mg']:
+                raise core.MotionSupersededError('motion_stale')
+            p['mg'] += 1
+        elif code == b'X' or (code == b'R' and argument == b'0') or (code == b'E' and argument == b'1'):
+            p['mg'] = p.get('mg', 0) + 1
         if code == b"L":
             number, state = map(int, argument.split(b","))
             p[f"sol{number}"] = state
@@ -153,7 +163,8 @@ class BackendTests(unittest.TestCase):
         runtime.set_stepper_control_mode({"web_position": False})
         for requested, wire in ((1, 1), (-1, -1), (0, 0)):
             result = runtime.set_stepper_local_run({"direction": requested})
-            self.assertEqual(self.stepper.commands[-1], f"V1 R{wire}\n".encode())
+            expected = f"V1 R{wire}" + (f"|{self.stepper.payload['mg'] - 1}" if wire else "") + "\n"
+            self.assertEqual(self.stepper.commands[-1], expected.encode())
             self.assertEqual(result["direction"], requested)
             self.assertEqual(result["stepper"]["stepper_moving"], bool(requested))
         result = runtime.set_stepper_speed({"speed_mm_s": 1.5})
@@ -589,7 +600,13 @@ class BackendTests(unittest.TestCase):
         default = runtime.experiment_state()
         self.assertEqual(default['state'], 'ready')
         self.assertEqual(default['name'], 'record_motor_solenoids.csv')
-        self.assertEqual(len(default['program']), 17)
+        self.assertEqual(len(default['program']), 19)
+        guard = default['program'][1]
+        self.assertEqual((guard['action'], guard['source'], guard['device'], guard['set_point']),
+                         ('reading_state', 'controllino', 'AI10', 'on'))
+        self.assertEqual((guard['min_mbar'], guard['max_mbar']), (0, 20))
+        self.assertEqual(default['program'][-2]['set_point'], 'off')
+        self.assertEqual(default['program'][-2]['device'], 'AI10')
         self.assertEqual(len(default['fail_safe_program']), 4)
         self.assertTrue(any(row['device'] == 'stepper' and row['set_point'] == 'move' for row in default['program']))
         self.assertIsNone(default['started_s'])

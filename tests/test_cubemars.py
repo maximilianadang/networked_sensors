@@ -12,6 +12,7 @@ import supervisor_core as core
 from dashboard_app.experiment import CSV_COLUMNS, ExperimentRunner, parse_program
 from dashboard_app.http import build_handler
 from dashboard_app.runtime import SourceMerger
+from dashboard_app.system_config import SystemConfig
 import test_backend_boundary as boundary
 
 
@@ -698,8 +699,14 @@ class CubemarsTests(unittest.TestCase):
     def test_record_motor_solenoids_example_completes_without_dro_in_order(self):
         self.stepper.enable_manual()
         self.stepper.payload.update(fw='1.5.3', cmax=core.CUBEMARS_PROTOCOL_MAX_RPM,
-                                    crmax=80, crdefault=80, cstop=1, dc=0, df=0, sol5=0, sol6=0)
+                                    crmax=80, crdefault=80, cstop=1, dc=0, df=0, sol5=0, sol6=0,
+                                    adc=[100] * 9, adcage=10, adcseq=1)
         self.stepper.refresh()
+        settings = SystemConfig(None).snapshot()
+        settings['pressure_inputs']['1'].update(volts_per_count=.01, calibration=dict(
+            voltage_min=0, voltage_max=10, pressure_min=0, pressure_max=25,
+            unit='mbar', reference='differential'))
+        self.config_path.write_text(json.dumps(settings))
         runtime = self.runtime()
         text = (Path(__file__).resolve().parents[1] / 'examples' / 'record_motor_solenoids.csv').read_text()
         runtime.load_experiment({'csv': text, 'name': 'record_motor_solenoids.csv'})
@@ -723,7 +730,7 @@ class CubemarsTests(unittest.TestCase):
                         self.stepper.refresh()
                 with runtime._condition:
                     runtime._poll_locked(elapsed)
-                if self.stepper.commands and runtime.experiment.current_index < 16:
+                if self.stepper.commands and runtime.experiment.current_index < len(runtime.experiment.program) - 1:
                     self.assertTrue(runtime.recording)
                 state = tuple(runtime.latest.get(f'solenoid{i}_on') for i in (1, 2, 3))
                 if not transitions or transitions[-1] != state:
@@ -737,10 +744,10 @@ class CubemarsTests(unittest.TestCase):
         elapsed, transitions = run_until_complete(0)
         snapshot = runtime.experiment_state()
         self.assertEqual(snapshot['state'], 'completed', snapshot['results'])
-        self.assertEqual(len(snapshot['results']), 17)
+        self.assertEqual(len(snapshot['results']), 19)
         self.assertTrue(all(row['status'] == 'passed' for row in snapshot['results']))
         self.assertFalse(runtime.recording)
-        self.assertEqual(snapshot['monitors'], {})
+        self.assertFalse(snapshot['monitors']['controllino/pressure1']['active'])
         self.assertFalse(runtime.latest['stepper_dro_capable'])
         self.assertFalse(runtime.latest['stepper_can_motor_active'])
         self.assertEqual(transitions, [(False, False, False), (True, False, False),
@@ -754,12 +761,12 @@ class CubemarsTests(unittest.TestCase):
         self.assertTrue(commands[9].startswith(b'V1 U0,80,'))
         self.assertEqual(len(commands), 10)
         self.assertTrue(any(c.startswith(b'V1 K') for c in self.stepper.commands))
-        move = snapshot['results'][10]
+        move = next(row for row in snapshot['results'] if row.get('motion_started'))
         self.assertTrue(move['motion_started'])
-        wait = snapshot['results'][11]
+        wait = next(row for row in snapshot['results'] if row.get('checks', {}).get('wait', {}).get('duration_s') == 5)
         self.assertGreaterEqual(wait['checks']['wait']['elapsed_s'], 5)
-        self.assertGreaterEqual(snapshot['results'][12]['finished_s'], wait['finished_s'])
-        self.assertTrue(snapshot['results'][-2]['stop_started'])
+        self.assertGreaterEqual(snapshot['results'][wait['row']]['finished_s'], wait['finished_s'])
+        self.assertTrue(any(row.get('stop_started') for row in snapshot['results']))
 
         # Repeat the same loaded program, with no reload or runtime reset.
         with patch.object(time, 'monotonic', return_value=runtime.monotonic0 + elapsed):
@@ -770,7 +777,7 @@ class CubemarsTests(unittest.TestCase):
         second = runtime.experiment_state()
         self.assertEqual(second['state'], 'completed', second['results'])
         self.assertEqual(second['program_id'], snapshot['program_id'])
-        self.assertEqual(len(second['results']), 17)
+        self.assertEqual(len(second['results']), 19)
         self.assertTrue(all(row['status'] == 'passed' for row in second['results']))
         self.assertEqual(second_transitions, transitions)
         self.assertFalse(runtime.latest['stepper_can_motor_active'])

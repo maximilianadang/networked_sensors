@@ -1,3 +1,7 @@
 /.arduino-build/
 __pycache__/
 *.py[cod]
+/recordings/*/upload.json
+/recordings/*/.upload-*
+client_secret*.json
+rclone.conf

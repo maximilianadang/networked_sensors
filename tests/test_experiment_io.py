@@ -84,9 +84,9 @@ class ExperimentIoTests(unittest.TestCase):
         result = runtime.experiment_state()['results'][-1]
         self.assertTrue(result['stop_requested'])
         self.assertFalse(result['stop_pending'])
-        self.assertTrue(result['request_finished_after_failure'])
-        self.assertTrue(self.stepper.commands[0].startswith(b'V1 G'))
-        self.assertEqual(self.stepper.commands[1:], [b'V1 X\n'])
+        self.assertIn('cancelled by a later Stop', result['request_error'])
+        self.assertNotIn('request_finished_after_failure', result)
+        self.assertEqual(self.stepper.commands, [b'V1 X\n'])
         self.assertFalse(self.stepper.status()['stepper_moving'])
         self.assertEqual(runtime.experiment_state()['state'], 'failed')
 

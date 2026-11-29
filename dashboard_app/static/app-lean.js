@@ -55,7 +55,7 @@ export function createToolbarComponent({
     }
   }
   const ids = [
-    "runDot", "runStatus", "clockText", "startRun", "stopRun", "exportRun"
+    "runDot", "runStatus", "clockText", "startRun", "stopRun", "exportRun", "recordingUploadStatus"
   ];
   for (const {index} of descriptors) ids.push(`sol${index}`);
   const els = elements(ids);
@@ -90,6 +90,13 @@ export function createToolbarComponent({
     els.startRun.disabled = recording || actions.has("recording");
     els.stopRun.disabled = !recording || actions.has("recording");
     els.exportRun.disabled = recording || !latestRecording;
+    const upload = run.recording_upload;
+    els.recordingUploadStatus.hidden = !upload?.enabled;
+    const uploadLabels = {idle: "Auto-upload ready", pending: "Upload queued",
+      uploading: "Uploading recording", uploaded: "Recording uploaded",
+      retry: "Upload pending retry", error: "Upload needs attention"};
+    setText(els.recordingUploadStatus, uploadLabels[upload?.state] || "");
+    els.recordingUploadStatus.title = upload?.error || upload?.run_id || "";
     updateSolenoidControls();
   }
 
@@ -590,6 +597,7 @@ export function stepperInterlockPresentation(latest) {
 }
 
 export function createStepperComponent({getLatest, applySample, limits}) {
+  let motionRevision = 0;
   const positionDigits = UI_CONFIG.metricPrecision.pistonPosition;
   const els = elements([
     "emergencyStop", "emergencyReset", "emergencyState", "stepperForm",
@@ -678,6 +686,8 @@ export function createStepperComponent({getLatest, applySample, limits}) {
     const speed = Number(els.stepperSpeed.value);
     const connected = latest && latest.stepper_connected === true;
     const controllino = latest && latest.stepper_mode === "controllino";
+    const motionGuardReady = !controllino ||
+      (Number.isInteger(latest.stepper_motion_epoch) && latest.stepper_motion_epoch > 0);
     const enabled = latest && latest.stepper_local_enabled === true;
     const d4Off = latest && latest.stepper_d4_raw === "HIGH";
     const commandCapable = latest && latest.stepper_command_capable === true;
@@ -782,9 +792,13 @@ export function createStepperComponent({getLatest, applySample, limits}) {
     els.stepperLocal.closest(".interlock-item").hidden = controllino;
     els.stepperManualDirection.closest(".interlock-item").hidden = controllino;
     els.stepperSoftwareRun.hidden = webPositionMode || !controllino;
-    const runDisabled = !connected || estopLatched || moving || actions.has("local-run");
+    const stopPending = ["stop", "local-stop", "estop"].some(key => actions.has(key));
+    const runDisabled = !connected || !motionGuardReady || estopLatched || moving || actions.has("local-run") || stopPending;
     els.stepperRunReverse.disabled = runDisabled || stepperLimitBlocks(latest, "reverse");
     els.stepperRunForward.disabled = runDisabled || stepperLimitBlocks(latest, "forward");
+    for (const button of [els.stepperRunReverse, els.stepperRunForward]) {
+      button.title = motionGuardReady ? "" : "Update Controllino firmware to 1.6.5 before starting motion";
+    }
     els.stepperRunStop.disabled = !connected || (!moving && !actions.has("local-run"));
     els.stepperDistance.disabled = !webPositionMode;
     els.stepperDistance.title = webPositionMode
@@ -798,13 +812,13 @@ export function createStepperComponent({getLatest, applySample, limits}) {
       : "Available only in Positional mode";
     setText(els.stepperSpeedLabel, "Speed (mm/s)");
     els.stepperMove.disabled = (actions.has("move") || actions.has("stop")) || !commandCapable ||
-      !directionCalibrationSafe || !connected || !webPositionMode || estopLatched ||
+      !directionCalibrationSafe || !connected || !motionGuardReady || !webPositionMode || estopLatched ||
       (!controllino && !enabled) || moving || !valid || !directionSelected || limitBlocked;
-    // A confirmed moving state exposes Stop even if Move has not returned yet.
+    // Stop is available while a move/home awaits dispatch or confirmation.
     els.stepperStop.disabled = actions.has("stop") || estopLatched ||
-      !commandCapable || !webPositionMode || !moving;
+      !commandCapable || !webPositionMode || (!moving && !actions.has("move") && !actions.has("home"));
     els.stepperHome.disabled = (actions.has("move") || actions.has("stop") || actions.has("home")) || !homeCapable ||
-      !directionCalibrationSafe || !connected || !webPositionMode || estopLatched ||
+      !directionCalibrationSafe || !connected || !motionGuardReady || !webPositionMode || estopLatched ||
       (!controllino && !enabled) || moving || (controllino && (!Number.isFinite(speed) || speed < limits.min_speed_mm_s || speed > limits.max_speed_mm_s)) || (authorizedDirection !== "reverse" && authorizedDirection !== "both");
     const modeDisabled = (actions.has("move") || actions.has("stop")) ||
       actions.has("mode") || !directionCalibrationSafe || !modeCommandCapable ||
@@ -1184,13 +1198,22 @@ export function createStepperComponent({getLatest, applySample, limits}) {
   function command(key, endpoint, body = {}, {
     success = () => {}, failure, finish, target = els.stepperMessage
   } = {}) {
+    const startsMotion = ["move", "home", "local-run"].includes(key);
+    if (["stop", "local-stop", "estop"].includes(key)) motionRevision += 1;
+    const revision = motionRevision;
+    if (startsMotion) body = {...body, motion_token: getLatest()?.stepper_motion_token,
+      motion_epoch: getLatest()?.stepper_motion_epoch ?? null};
+    const obsolete = () => startsMotion && (revision !== motionRevision ||
+      body.motion_token !== getLatest()?.stepper_motion_token);
     messageSticky = true;
     return actions.run(key, () => postJson(endpoint, body), {
       success: payload => {
+        if (obsolete()) return;
         if (payload.sample) applySample(payload.sample);
         success(payload);
       },
       failure: error => {
+        if (obsolete() || error.outcome === "superseded") return;
         const unconfirmed = error.outcome === "unconfirmed";
         const message = unconfirmed ? `${key}: awaiting controller confirmation` : `${key} failed: ${error.message}`;
         setText(target, message);
@@ -1515,7 +1538,7 @@ function thermocoupleReading(sample, device) {
 }
 
 export function createThermocoupleComponent({descriptors}) {
-  const els = elements(["thermocoupleForm", "thermocoupleReadings", "thermocoupleStatus", "thermocoupleEmpty", "thermocoupleSave"]);
+  const els = elements(["thermocoupleForm", "thermocoupleReadings", "thermocoupleStatus", "thermocoupleEmpty", "thermocoupleSave", "thermocoupleDeviceSettings"]);
   const actions = createActions({
     onError: error => setText(els.thermocoupleStatus, `Save failed: ${error.message}`)
   });
@@ -1572,7 +1595,13 @@ export function createThermocoupleComponent({descriptors}) {
     });
   });
 
-  function render(sample) {
+  function render(sample, deviceHost = "") {
+    const host = deviceHost.includes(":") && !deviceHost.startsWith("[") ? `[${deviceHost}]` : deviceHost;
+    els.thermocoupleDeviceSettings.hidden = !host || sample.ed593_mode === "off";
+    if (host) {
+      els.thermocoupleDeviceSettings.href = `http://${host}/`;
+      els.thermocoupleDeviceSettings.title = `ED-593 channel enable/type settings at ${host}. Requires access to the sensor network.`;
+    }
     const mask = sample.ed593_discovered_mask;
     // The source snapshots discovery once per dashboard run, across browser
     // refreshes and transport reconnects. Live faults never change this list.
@@ -1759,8 +1788,9 @@ export function renderSources(sample, historyLength) {
   const espConnected = sample.esp32_connected;
   const dxConnected = sample.dxmr90_connected;
   const stepperConnected = sample.stepper_connected;
-  const espMode = sample.esp32_mode || "--";
+  const espMode = sample.esp32_mode || "off";
   sourceEls.espStatus.closest(".pill").hidden = espMode === "off";
+  sourceEls.espMode.closest(".source-row").hidden = espMode === "off";
   const dxMode = sample.dxmr90_mode || "--";
   const stepperMode = sample.stepper_mode || "--";
   const pressureAdcReady = sample.esp32_pressure_adc_ready === true;
@@ -2273,7 +2303,7 @@ export async function startDashboard() {
     toolbar.renderSample(state.latest);
     renderMetrics(state.latest, metadata?.powderFlowRateGPerS());
     measurements.render(state.latest);
-    thermocouples.render(state.latest);
+    thermocouples.render(state.latest, state.run.ed593_host);
     renderSources(state.latest, state.history.length);
     stepper.render(state.latest);
     scheduleCharts();
